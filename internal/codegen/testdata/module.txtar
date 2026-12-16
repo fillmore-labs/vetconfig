@@ -1,0 +1,282 @@
+A module with linters for every supported wiring. Analyzers describe the configuration they received in Doc, and the
+fake multichecker prints it, so running a generated suite shows how it is wired.
+
+-- go.mod --
+module example.com/app
+
+go 1.26
+
+require golang.org/x/tools v0.0.0
+
+replace golang.org/x/tools => ./xtools
+
+replace example.com/late => ./late
+-- xtools/go.mod --
+module golang.org/x/tools
+
+go 1.26
+-- xtools/go/analysis/analysis.go --
+package analysis
+
+import "flag"
+
+type Pass struct{}
+
+type Analyzer struct {
+	Name  string
+	Doc   string
+	Flags flag.FlagSet
+	Run   func(*Pass) (any, error)
+}
+-- xtools/go/analysis/multichecker/multichecker.go --
+package multichecker
+
+import (
+	"flag"
+	"fmt"
+
+	"golang.org/x/tools/go/analysis"
+)
+
+func Main(analyzers ...*analysis.Analyzer) {
+	for _, a := range analyzers {
+		if a.Run != nil {
+			if _, err := a.Run(nil); err != nil {
+				fmt.Println(a.Name, "failed")
+				continue
+			}
+		}
+
+		fmt.Print(a.Name, " ", a.Doc)
+		a.Flags.VisitAll(func(f *flag.Flag) { fmt.Printf("%s=%s;", f.Name, f.Value) })
+		fmt.Println()
+	}
+}
+-- flagged/flagged.go --
+package flagged
+
+import "golang.org/x/tools/go/analysis"
+
+var Analyzer = newAnalyzer("flagged")
+
+var Other = newAnalyzer("other")
+
+func newAnalyzer(name string) *analysis.Analyzer {
+	a := &analysis.Analyzer{Name: name}
+	a.Flags.Bool("strict", false, "")
+	a.Flags.String("tags", "", "")
+
+	return a
+}
+-- suite/suite.go --
+package suite
+
+import "golang.org/x/tools/go/analysis"
+
+var Suite = []*analysis.Analyzer{{Name: "suite1"}, {Name: "suite2"}}
+-- options/options.go --
+package options
+
+import (
+	"fmt"
+
+	"golang.org/x/tools/go/analysis"
+)
+
+type Option func(*analysis.Analyzer)
+
+func New(opts ...Option) *analysis.Analyzer {
+	a := &analysis.Analyzer{Name: "options"}
+	for _, opt := range opts {
+		opt(a)
+	}
+
+	return a
+}
+
+func NewSlice(opts ...Option) []*analysis.Analyzer { return []*analysis.Analyzer{New(opts...)} }
+
+func NewTwo(string, int) *analysis.Analyzer { return nil }
+
+func WithMaxDepth(n int) Option { return describe("max-depth", n) }
+
+func WithStrict(strict bool) Option { return describe("strict", strict) }
+
+type Level string
+
+func WithLevel(level Level) Option { return describe("level", level) }
+
+func WithInclude(names []string) Option { return describe("include", names) }
+
+func WithExclude(names ...string) Option { return describe("exclude", names) }
+
+func describe(name string, v any) Option {
+	return func(a *analysis.Analyzer) { a.Doc += fmt.Sprintf("%s=%v;", name, v) }
+}
+-- reader/analyzer/analyzer.go --
+// Package reader has a name different from its directory.
+package reader
+
+import (
+	"io"
+
+	"golang.org/x/tools/go/analysis"
+)
+
+type Option func(*analysis.Analyzer) error
+
+func New(opts ...Option) (*analysis.Analyzer, error) {
+	a := &analysis.Analyzer{Name: "reader"}
+	for _, opt := range opts {
+		if err := opt(a); err != nil {
+			return nil, err
+		}
+	}
+
+	return a, nil
+}
+
+func WithConfig(r io.Reader) Option {
+	return func(a *analysis.Analyzer) error {
+		config, err := io.ReadAll(r)
+		a.Doc = string(config)
+
+		return err
+	}
+}
+-- settings/settings.go --
+package settings
+
+import (
+	"fmt"
+
+	"golang.org/x/tools/go/analysis"
+)
+
+type Settings struct {
+	Strict bool `json:"strict"`
+}
+
+func New(s *Settings) (*analysis.Analyzer, error) {
+	return &analysis.Analyzer{Name: "settings", Doc: fmt.Sprintf("%+v", *s)}, nil
+}
+-- foreign/foreign.go --
+// Package foreign takes settings declared in another package.
+package foreign
+
+import (
+	"fmt"
+
+	"golang.org/x/tools/go/analysis"
+
+	"example.com/app/foreign/internal/hidden"
+	"example.com/app/settings"
+)
+
+type Exported = hidden.Settings
+
+func NewExported(s Exported) *analysis.Analyzer {
+	return &analysis.Analyzer{Name: "exported", Doc: fmt.Sprintf("%+v", s)}
+}
+
+func New(s settings.Settings) *analysis.Analyzer {
+	return &analysis.Analyzer{Name: "foreign", Doc: fmt.Sprintf("%+v", s)}
+}
+-- foreign/internal/hidden/hidden.go --
+package hidden
+
+type Settings struct {
+	Strict bool `json:"strict"`
+}
+-- adapter/adapter.go --
+package adapter
+
+import (
+	"io"
+
+	"golang.org/x/tools/go/analysis"
+)
+
+func Analyzers(config []byte) ([]*analysis.Analyzer, error) {
+	return []*analysis.Analyzer{{Name: "adapter1", Doc: string(config)}, {Name: "adapter2"}}, nil
+}
+
+func FromReader(r io.Reader, _ ...func()) (*analysis.Analyzer, error) {
+	config, err := io.ReadAll(r)
+
+	return &analysis.Analyzer{Name: "adapter", Doc: string(config)}, err
+}
+-- one/checks/checks.go --
+package checks
+
+import "golang.org/x/tools/go/analysis"
+
+var A, B = &analysis.Analyzer{Name: "oneA"}, &analysis.Analyzer{Name: "oneB"}
+-- two/checks/checks.go --
+package checks
+
+import "golang.org/x/tools/go/analysis"
+
+var A, B = &analysis.Analyzer{Name: "twoA"}, &analysis.Analyzer{Name: "twoB"}
+-- empty/empty.go --
+package empty
+-- broken/broken.go --
+package broken
+
+import "golang.org/x/tools/go/analysis"
+
+var Analyzer = &analysis.Analyzer{Name: undefined}
+-- renamed/extra_main.go --
+//go:build ignore
+
+package main
+-- renamed/vetconfig_gen.go --
+// Code generated by vetconfig. DO NOT EDIT.
+
+package oldname
+-- renamed/wiring.go --
+// Package newname has been renamed since the generated file was written.
+package newname
+-- late/go.mod --
+module example.com/late
+
+go 1.26
+-- late/late.go --
+// Package late is in a module that is not required.
+package late
+
+import "golang.org/x/tools/go/analysis"
+
+var Analyzer = &analysis.Analyzer{Name: "late"}
+-- vet/wiring.go --
+// Package vet receives the generated files. Referencing Suite makes it incomplete without them.
+package vet
+
+import (
+	"io"
+
+	"golang.org/x/tools/go/analysis"
+)
+
+var count = len(Suite)
+
+var local = &analysis.Analyzer{Name: "local"}
+
+func Build(r io.Reader) (*analysis.Analyzer, error) {
+	config, err := io.ReadAll(r)
+
+	return &analysis.Analyzer{Name: "build", Doc: string(config)}, err
+}
+
+func clashAnalyzer(config []byte) *analysis.Analyzer {
+	return &analysis.Analyzer{Name: "clash", Doc: string(config)}
+}
+-- vet/vetconfig_gen.go --
+// Package vet is stale: it uses a removed package, and its Build conflicts with the adapter added since.
+package vet
+
+import "example.com/app/removed"
+
+var Suite = removed.Suite
+
+func Build() {}
